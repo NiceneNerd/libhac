@@ -83,7 +83,7 @@ fn main() -> libhac::Result<()> {
 | CNMT, NACP | ported |
 | NPDM | ported; kernel capabilities kept as raw descriptors |
 | Key derivation (`KeySet`) | not ported: derived keys are read from `prod.keys` |
-| Patch (BKTR indirect/AES-CTR-EX) and sparse sections | not ported |
+| Patch RomFS (BKTR indirect/AES-CTR-EX) | ported, including owned readers; sparse sections not ported |
 | Writable storage, `IFileSystem`/`IFile` abstractions | not ported |
 | XCI | partial: card header, root and partition HFS0 |
 | NCZ/XCZ (nsz) | NCZ reading (block and solid), block NCZ writing, NSZ/XCZ images of block NCZs (feature `ncz`) |
