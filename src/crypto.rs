@@ -25,6 +25,16 @@ pub fn aes_ecb_decrypt(key: &[u8; 16], data: &mut [u8]) {
     }
 }
 
+/// AES-128-ECB encryption in place. A trailing partial block is left as is.
+pub fn aes_ecb_encrypt(key: &[u8; 16], data: &mut [u8]) {
+    let c = aes(key);
+    for chunk in data.as_chunks_mut::<16>().0 {
+        let mut b = Block::<Aes128>::from(*chunk);
+        c.encrypt_block(&mut b);
+        chunk.copy_from_slice(&b);
+    }
+}
+
 /// AES-XTS decryption with Nintendo's big-endian sector number tweak.
 ///
 /// # Panics
@@ -55,13 +65,7 @@ pub fn aes_xts_decrypt(key: &[u8; 32], data: &mut [u8], sector_size: usize, firs
 }
 
 /// The inverse of [`aes_xts_decrypt`], to build test headers.
-#[cfg(test)]
-pub(crate) fn aes_xts_encrypt(
-    key: &[u8; 32],
-    data: &mut [u8],
-    sector_size: usize,
-    first_sector: u128,
-) {
+pub fn aes_xts_encrypt(key: &[u8; 32], data: &mut [u8], sector_size: usize, first_sector: u128) {
     let (halves, _) = key.as_chunks::<16>();
     let data_cipher = aes(&halves[0]);
     let tweak_cipher = aes(&halves[1]);
