@@ -212,8 +212,8 @@ struct BlockCache {
 }
 
 /// Data level of a hash tree; every block read is checked up to the master hash.
-struct VerifiedStorage<'a, S> {
-    base: SectionStorage<'a, S>,
+struct VerifiedStorage<B> {
+    base: B,
     levels: Vec<HashLevel>,
     master_hash: [u8; 32],
     /// How a partial last block is hashed: IVFC hashes it zero-padded to the
@@ -222,7 +222,7 @@ struct VerifiedStorage<'a, S> {
     cache: RefCell<BlockCache>,
 }
 
-impl<S: ReadAt> VerifiedStorage<'_, S> {
+impl<B: ReadAt> VerifiedStorage<B> {
     fn block(&self, level: usize, index: u64) -> Result<Block> {
         let is_data = level + 1 == self.levels.len();
         {
@@ -307,7 +307,7 @@ impl<S: ReadAt> VerifiedStorage<'_, S> {
     }
 }
 
-impl<S: ReadAt> ReadAt for VerifiedStorage<'_, S> {
+impl<B: ReadAt> ReadAt for VerifiedStorage<B> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let data_level = self.levels.len() - 1;
         check_range(offset, buf.len(), self.size()?)?;
@@ -429,7 +429,7 @@ fn bucket_tree(
 /// LibHac `CompressedStorage`: the decompressed view of a verified data
 /// level, described by a bucket tree stored inside that level.
 struct CompressedStorage<'a, S> {
-    base: VerifiedStorage<'a, S>,
+    base: VerifiedStorage<SectionStorage<'a, S>>,
     entries: Vec<CompressedEntry>,
     size: u64,
     /// Index and output of the last LZ4 entry decompressed, so small reads
@@ -440,7 +440,7 @@ struct CompressedStorage<'a, S> {
 impl<'a, S: ReadAt> CompressedStorage<'a, S> {
     /// `info` is the FS header `CompressionInfo`: table offset and size,
     /// then the bucket tree header.
-    fn open(base: VerifiedStorage<'a, S>, info: &[u8]) -> Result<Self> {
+    fn open(base: VerifiedStorage<SectionStorage<'a, S>>, info: &[u8]) -> Result<Self> {
         let mut entries = Vec::new();
         let size = bucket_tree(
             &base,
@@ -574,9 +574,13 @@ impl FsHeader<'_> {
     }
     /// LibHac `NcaFsHeader.AesCtrExInfo` (patch sections): table offset
     /// and size, then the bucket tree header.
-    #[cfg(feature = "ncz")]
     fn aes_ctr_ex_info(&self) -> &[u8] {
         &self.raw[0x120..0x140]
+    }
+    /// LibHac `NcaFsHeader.PatchInfo.Indirect`: table offset and size,
+    /// then the bucket tree header.
+    fn indirect_info(&self) -> &[u8] {
+        &self.raw[0x100..0x120]
     }
     pub(crate) fn upper_counter(&self) -> [u8; 8] {
         u64_le(self.raw, 0x140).to_be_bytes()
@@ -830,7 +834,6 @@ impl<S: ReadAt> Nca<S> {
     /// key `key`: offset in the NCA, size and upper counter of each part.
     /// Each bucket tree entry has its own counter generation up to the end
     /// of the tree; the tables after it use the FS header counter.
-    #[cfg(feature = "ncz")]
     pub(crate) fn aes_ctr_ex_ranges(
         &self,
         i: SectionIndex,
@@ -911,13 +914,130 @@ impl<S: ReadAt> Nca<S> {
             ctr,
         };
 
-        let raw = fsh.raw;
-        let hash_type = match (fsh.hash_type(), fsh.fs_type()) {
-            (HashType::AUTO, FsType::PFS0) => HashType::SHA256,
-            (HashType::AUTO, FsType::ROMFS) => HashType::IVFC,
-            (t, _) => t,
+        let (levels, master_hash, zero_pad) = hash_levels(&fsh)?;
+        for l in &levels {
+            if !in_range(l.offset, l.size, base.size) {
+                fail!(OutOfRange, "Hash level out of range");
+            }
+        }
+        let verified = VerifiedStorage {
+            base,
+            levels,
+            master_hash,
+            zero_pad,
+            cache: Default::default(),
         };
-        let (levels, master_hash, zero_pad) = match hash_type {
+        Ok(SectionReader(match fsh.compression_info() {
+            Some(info) => Layer::Compressed(CompressedStorage::open(verified, info)?),
+            None => Layer::Verified(verified),
+        }))
+    }
+
+    /// Open a patch section (`is_patch_section`) as the RomFS of `original`
+    /// patched by this update NCA, the way LibHac's
+    /// `OpenFileSystemWithPatch` does. `original` is the base game NCA and
+    /// `i` the data section of both.
+    ///
+    /// The layers are: AES-CTR-EX decryption of the update section, the
+    /// indirect (BKTR) table choosing per virtual range between the base
+    /// section and the update's own data, then the usual hash verification.
+    pub fn open_patch_section<'a, T: ReadAt>(
+        &'a self,
+        original: &'a Nca<T>,
+        i: SectionIndex,
+        title_keys: &TitleKeys,
+        original_title_keys: &TitleKeys,
+    ) -> Result<PatchSectionReader<'a, S, T>> {
+        if !self.is_section_enabled(i) {
+            fail!(InvalidData, "Section {i} is empty");
+        }
+        let fsh = self.fs_header(i);
+        if !fsh.is_patch_section() {
+            fail!(Unsupported, "Section {i} is not a patch section");
+        }
+        if fsh.has_sparse_layer() {
+            fail!(Unsupported, "Sparse sections are not supported");
+        }
+        if fsh.encryption_type() != EncryptionType::AES_CTR_EX {
+            fail!(
+                Unsupported,
+                "Unsupported patch section encryption type {}",
+                fsh.encryption_type().0
+            );
+        }
+        let (start, end) = self.section_bounds(i);
+        if end < start || end > self.storage.size()? {
+            fail!(OutOfRange, "Section {i} is out of range");
+        }
+        let key = self.section_key(title_keys)?;
+        let patch = AesCtrExStorage::open(self, i, &key)?;
+
+        // The indirect table is read from the decrypted update section.
+        let info = fsh.indirect_info();
+        let patch_size = u64_le(info, 0);
+        let mut entries = Vec::new();
+        let size = bucket_tree(&patch, info, 0x14, "indirect", &mut |e| {
+            entries.push(IndirectEntry {
+                virt: u64_le(e, 0),
+                phys: u64_le(e, 8),
+                index: i32::from_le_bytes(e[0x10..0x14].try_into().unwrap()),
+            });
+        })?;
+
+        // The base NCA contributes its raw decrypted section, without its
+        // own integrity layer (LibHac `OpenIndirectableStorageAsOriginal`).
+        let (ostart, oend) = original.section_bounds(i);
+        let ofsh = original.fs_header(i);
+        let octr = match ofsh.encryption_type() {
+            EncryptionType::NONE => None,
+            EncryptionType::AES_CTR => Some(CtrKey::new(
+                &original.section_key(original_title_keys)?,
+                ofsh.upper_counter(),
+            )),
+            t => fail!(
+                Unsupported,
+                "Unsupported base section encryption type {}",
+                t.0
+            ),
+        };
+        let indirect = IndirectStorage {
+            entries,
+            size,
+            original: SectionStorage {
+                nca: &original.storage,
+                start: ostart,
+                size: oend - ostart,
+                ctr: octr,
+            },
+            patch,
+            patch_size,
+        };
+        let (levels, master_hash, zero_pad) = hash_levels(&fsh)?;
+        for l in &levels {
+            if !in_range(l.offset, l.size, indirect.size) {
+                fail!(OutOfRange, "Hash level out of range");
+            }
+        }
+        Ok(PatchSectionReader(VerifiedStorage {
+            base: indirect,
+            levels,
+            master_hash,
+            zero_pad,
+            cache: Default::default(),
+        }))
+    }
+}
+
+/// Hash tree description of an NCA section: the levels, the master hash and
+/// whether a partial block is hashed zero-padded to the block size.
+fn hash_levels(fsh: &FsHeader) -> Result<(Vec<HashLevel>, [u8; 32], bool)> {
+    let raw = fsh.raw;
+    let hash_type = match (fsh.hash_type(), fsh.fs_type()) {
+        (HashType::AUTO, FsType::PFS0) => HashType::SHA256,
+        (HashType::AUTO, FsType::ROMFS) => HashType::IVFC,
+        (t, _) => t,
+    };
+    Ok(match hash_type {
             HashType::SHA256 => {
                 let master: [u8; 32] = array_at(raw, 0x08)?;
                 let block_size = u32_le(raw, 0x28) as u64;
@@ -974,23 +1094,121 @@ impl<S: ReadAt> Nca<S> {
                 (levels, array_at(raw, 0xC8)?, true)
             }
             t => fail!(Unsupported, "Unsupported hash type {}", t.0),
-        };
-        for l in &levels {
-            if !in_range(l.offset, l.size, base.size) {
-                fail!(OutOfRange, "Hash level out of range");
+    })
+}
+
+/// AES-CTR-EX decrypted view of a patch section: each subsection uses its
+/// own counter generation (LibHac `AesCtrExStorage`). Offsets are relative
+/// to the start of the section.
+struct AesCtrExStorage<'a, S> {
+    nca: &'a S,
+    start: u64,
+    size: u64,
+    parts: Vec<(u64, u64, CtrKey)>,
+}
+
+impl<'a, S: ReadAt> AesCtrExStorage<'a, S> {
+    fn open(nca: &'a Nca<S>, i: SectionIndex, key: &[u8; 16]) -> Result<Self> {
+        let (start, end) = nca.section_bounds(i);
+        let parts = nca
+            .aes_ctr_ex_ranges(i, key)?
+            .into_iter()
+            .map(|(offset, size, upper)| (offset, size, CtrKey::new(key, upper)))
+            .collect();
+        Ok(AesCtrExStorage {
+            nca: &nca.storage,
+            start,
+            size: end - start,
+            parts,
+        })
+    }
+}
+
+impl<S: ReadAt> ReadAt for AesCtrExStorage<'_, S> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.size)?;
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = self.start + offset + done as u64;
+            let i = self.parts.partition_point(|p| p.0 <= pos) - 1;
+            let (start, size, key) = &self.parts[i];
+            let end = start + size;
+            if pos >= end {
+                fail!(OutOfRange, "AesCtrEx read out of range");
             }
+            let n = ((end - pos) as usize).min(buf.len() - done);
+            let out = &mut buf[done..done + n];
+            self.nca.read_at(pos, out)?;
+            key.apply(pos, out);
+            done += n;
         }
-        let verified = VerifiedStorage {
-            base,
-            levels,
-            master_hash,
-            zero_pad,
-            cache: Default::default(),
-        };
-        Ok(SectionReader(match fsh.compression_info() {
-            Some(info) => Layer::Compressed(CompressedStorage::open(verified, info)?),
-            None => Layer::Verified(verified),
-        }))
+        Ok(())
+    }
+    fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
+}
+
+/// One indirect (BKTR) entry: the virtual range starting at `virt` is read
+/// from storage `index` (0 = base NCA section, 1 = update data) at `phys`.
+struct IndirectEntry {
+    virt: u64,
+    phys: u64,
+    index: i32,
+}
+
+/// Patched view of a section: an indirect table chooses, per virtual range,
+/// between the base NCA's raw section and the update NCA's own data
+/// (LibHac `IndirectStorage`).
+struct IndirectStorage<'a, S, T> {
+    entries: Vec<IndirectEntry>,
+    size: u64,
+    original: SectionStorage<'a, T>,
+    patch: AesCtrExStorage<'a, S>,
+    patch_size: u64,
+}
+
+impl<S: ReadAt, T: ReadAt> ReadAt for IndirectStorage<'_, S, T> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        check_range(offset, buf.len(), self.size)?;
+        let mut done = 0;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let i = self.entries.partition_point(|e| e.virt <= pos) - 1;
+            let e = &self.entries[i];
+            let end = self.entries.get(i + 1).map_or(self.size, |n| n.virt);
+            let n = ((end - pos) as usize).min(buf.len() - done);
+            let phys = e.phys + (pos - e.virt);
+            let out = &mut buf[done..done + n];
+            match e.index {
+                0 => self.original.read_at(phys, out)?,
+                1 => {
+                    if phys + n as u64 > self.patch_size {
+                        fail!(OutOfRange, "Indirect patch read out of range");
+                    }
+                    self.patch.read_at(phys, out)?;
+                }
+                other => fail!(InvalidData, "Invalid indirect storage index {}", other),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    fn size(&self) -> Result<u64> {
+        Ok(self.size)
+    }
+}
+
+/// The hash-verified patched RomFS of a base and an update NCA, returned by
+/// [`Nca::open_patch_section`].
+pub struct PatchSectionReader<'a, S, T>(VerifiedStorage<IndirectStorage<'a, S, T>>);
+
+impl<S: ReadAt, T: ReadAt> ReadAt for PatchSectionReader<'_, S, T> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read_at(offset, buf)
+    }
+    fn size(&self) -> Result<u64> {
+        self.0.size()
     }
 }
 
@@ -999,7 +1217,7 @@ impl<S: ReadAt> Nca<S> {
 pub struct SectionReader<'a, S>(Layer<'a, S>);
 
 enum Layer<'a, S> {
-    Verified(VerifiedStorage<'a, S>),
+    Verified(VerifiedStorage<SectionStorage<'a, S>>),
     Compressed(CompressedStorage<'a, S>),
 }
 
@@ -1029,7 +1247,7 @@ mod tests {
         v
     }
 
-    fn verified(backing: &Vec<u8>) -> VerifiedStorage<'_, Vec<u8>> {
+    fn verified(backing: &Vec<u8>) -> VerifiedStorage<SectionStorage<'_, Vec<u8>>> {
         let data_len = backing.len() as u64 - 32;
         VerifiedStorage {
             base: SectionStorage {
